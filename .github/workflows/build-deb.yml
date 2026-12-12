@@ -1,0 +1,130 @@
+name: Build deb packages
+
+# Builds the Debian packages of the sound sets and hands them to
+# signalwire/freeswitch-package-trigger, which publishes them into the apt
+# repositories.
+#
+# A package is built from the tarball of the GitHub Release of its version,
+# <voice>-<version>, the version being the one debian/<package>.changelog
+# names (get-orig-source in debian/rules.tmpl). That release must exist:
+# "Build sound packages" makes it. Nothing here builds a tarball or writes to
+# a release.
+#
+# The packages are "Architecture: all" and the same for every distribution,
+# so there is one build and one archive. A package keeps the version of its
+# changelog: building a version again changes nothing in the apt
+# repositories, they keep the package they publish.
+
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: >-
+          Space-separated source packages to publish, as debian/ names them,
+          e.g. "freeswitch-sounds-en-us-callie freeswitch-music-default",
+          or "all".
+        required: true
+        default: "all"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  # The shared build workflow gives the Docker build no parameter of the run,
+  # so the build makes every package of debian/ and ARTIFACTS_PATTERN picks
+  # the ones asked for out of what it made.
+  select:
+    name: 'Select packages'
+    runs-on: ubuntu-latest
+    outputs:
+      pattern: ${{ steps.pattern.outputs.pattern }}
+    steps:
+      - name: Checkout debian/
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: debian
+          persist-credentials: false
+
+      - name: Make the pattern of the packages
+        id: pattern
+        shell: bash
+        env:
+          # Passed via env (not inlined into the script) to avoid shell
+          # injection from the workflow input.
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          set -euo pipefail
+
+          read -r -a packages <<< "${PACKAGES}"
+          if [[ "${#packages[@]}" -eq 0 ]]; then
+            echo "::error::No package given"
+            exit 1
+          fi
+
+          # "all": every package the build makes
+          if [[ "${#packages[@]}" -eq 1 && "${packages[0]}" == "all" ]]; then
+            echo 'pattern=.*\.deb$' | tee -a "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          names=()
+          for package in "${packages[@]}"; do
+            if [[ ! "${package}" =~ ^[A-Za-z0-9-]+$ || ! -f "debian/${package}.changelog" ]]; then
+              echo "::error::Not a source package of debian/: ${package}"
+              echo "The source packages of debian/:"
+              basename -a -s .changelog debian/*.changelog
+              exit 1
+            fi
+
+            # The name of the package as its changelog spells it: the files
+            # of debian/ may differ from it in case
+            name=$(sed -n '1s/ .*//p' "debian/${package}.changelog")
+            if [[ ! "${name}" =~ ^[a-z0-9-]+$ ]]; then
+              echo "::error::Cannot read the name of the package from debian/${package}.changelog"
+              exit 1
+            fi
+            names+=("${name}")
+          done
+
+          # <name>_<version>_all.deb, in whatever directory
+          pattern=".*/($(IFS='|'; echo "${names[*]}"))_[^/]*\.deb$"
+          echo "pattern=${pattern}" | tee -a "${GITHUB_OUTPUT}"
+
+  deb:
+    name: 'DEB'
+    needs:
+      - select
+    permissions:
+      id-token: write
+      contents: read
+    uses: signalwire/actions-template/.github/workflows/cicd-docker-build-and-distribute.yml@main
+    with:
+      ARTIFACTS_PATTERN: ${{ needs.select.outputs.pattern }}
+      DOCKERFILE: .github/docker/debian/Dockerfile
+      MAINTAINER: 'Andrey Volk <andrey@signalwire.com>'
+      # The folder of the build. META_CONTENT of
+      # meta-freeswitch-package-trigger names it again: change them together.
+      META_FILE_PATH_PREFIX: /var/www/freeswitch-sounds/public/unstable/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}
+      PLATFORM: amd64
+      TARGET_ARTIFACT_NAME: debian-all-public-unstable-artifact
+      UPLOAD_BUILD_ARTIFACTS: true
+      UPLOAD_WITH_GCS: false
+      UPLOAD_WITH_R2: true
+
+  # Announces the build to signalwire/freeswitch-package-trigger, which publishes it.
+  # META_CONTENT names the folder the deb job uploaded the archive to.
+  meta-freeswitch-package-trigger:
+    name: 'Publish build data to meta-repo (freeswitch-package-trigger)'
+    needs:
+      - deb
+    permissions:
+      id-token: write
+      contents: read
+    uses: signalwire/actions-template/.github/workflows/meta-repo-content.yml@main
+    with:
+      META_CONTENT: 's3://apt-builds/freeswitch-sounds/public/unstable/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}'
+      META_REPO: signalwire/freeswitch-package-trigger
+      META_REPO_BRANCH: trigger/freeswitch-sounds/${{ github.ref_name }}
+    secrets:
+      GH_BOT_DEPLOY_TOKEN: ${{ secrets.PAT }}
