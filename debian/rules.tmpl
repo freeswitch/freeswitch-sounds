@@ -74,9 +74,12 @@ build: build-indep
 build-arch:
 build-indep: $(dflacs)
 
+# The upstream tarball is a file of the release <voice>-<version> of
+# freeswitch/freeswitch-sounds, <voice> being the upstream name without
+# "freeswitch-sounds-" in front.
 get-orig-source:
 	$(eval tmpdir := $(shell mktemp -d --tmpdir=.))
-	wget -O $(tmpdir)/upstream.tgz "http://files.freeswitch.org/$(upkg)-$(srate)-$(ver).tar.gz"
+	wget -O $(tmpdir)/upstream.tgz "https://github.com/freeswitch/freeswitch-sounds/releases/download/$(patsubst freeswitch-sounds-%,%,$(upkg))-$(ver)/$(upkg)-$(srate)-$(ver).tar.gz"
 	mkdir -p $(tmpdir)/$(pkg)-$(ver)
 	tar -x -C $(tmpdir)/$(pkg)-$(ver) -f $(tmpdir)/upstream.tgz
 	if [ ! -d $(tmpdir)/$(pkg)-$(ver)/music ]; then \
